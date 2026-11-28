@@ -1,9 +1,9 @@
 import logging
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import RedirectResponse
 from openai import OpenAIError
 
@@ -13,31 +13,38 @@ from ado_triage_agent.config import Settings, get_settings
 from ado_triage_agent.models import IntakeRequest, TriageResult
 from ado_triage_agent.security import build_webhook_auth
 from ado_triage_agent.service import IntakeService
-from ado_triage_agent.triage_engine import TriageEngine, TriageError
+from ado_triage_agent.triage_engine import TriageEngine, TriageError, TriageEvaluator
 
 logger = logging.getLogger("ado_triage_agent")
+
+ADO_FAILED = "Azure DevOps request failed."
+LLM_FAILED = "Triage model request failed."
+INTERNAL_ERROR = "Internal server error."
+IN_PROGRESS = "An intake with this external_ref is already in progress."
+LOG_BODY_LIMIT = 500
 
 
 def _to_http_error(exc: Exception) -> HTTPException:
     """Log the real failure server-side; give callers only a generic message."""
+    bad_gateway = status.HTTP_502_BAD_GATEWAY
     if isinstance(exc, httpx.HTTPStatusError):
         logger.error(
             "Azure DevOps returned %s for %s %s: %s",
             exc.response.status_code,
             exc.request.method,
             exc.request.url,
-            exc.response.text[:500],
+            exc.response.text[:LOG_BODY_LIMIT],
             exc_info=exc,
         )
-        return HTTPException(502, "Azure DevOps request failed.")
+        return HTTPException(bad_gateway, ADO_FAILED)
     if isinstance(exc, httpx.TransportError):
         logger.error("Azure DevOps unreachable: %r", exc, exc_info=exc)
-        return HTTPException(502, "Azure DevOps request failed.")
+        return HTTPException(bad_gateway, ADO_FAILED)
     if isinstance(exc, OpenAIError | TriageError):
         logger.error("LLM triage failed: %r", exc, exc_info=exc)
-        return HTTPException(502, "Triage model request failed.")
+        return HTTPException(bad_gateway, LLM_FAILED)
     logger.error("Unhandled error while processing intake", exc_info=exc)
-    return HTTPException(500, "Internal server error.")
+    return HTTPException(status.HTTP_500_INTERNAL_SERVER_ERROR, INTERNAL_ERROR)
 
 
 def _ref_tag_for(payload: IntakeRequest) -> str | None:
@@ -47,13 +54,13 @@ def _ref_tag_for(payload: IntakeRequest) -> str | None:
 
 
 @contextmanager
-def _claim_ref(in_flight: set[str], ref_tag: str | None) -> Generator[None]:
+def _claim_ref(in_flight: set[str], ref_tag: str | None) -> Iterator[None]:
     """Reject a concurrent delivery of the same (source, external_ref) with 409."""
     if ref_tag is None:
         yield
         return
     if ref_tag in in_flight:
-        raise HTTPException(409, "An intake with this external_ref is already in progress.")
+        raise HTTPException(status.HTTP_409_CONFLICT, IN_PROGRESS)
     in_flight.add(ref_tag)
     try:
         yield
@@ -65,7 +72,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     ado_client: AzureDevOpsClient | None = None,
-    triage_engine: TriageEngine | None = None,
+    triage_engine: TriageEvaluator | None = None,
 ) -> FastAPI:
     """Application factory. Run with: uvicorn ado_triage_agent.main:create_app --factory"""
     settings = settings or get_settings()
@@ -75,7 +82,7 @@ def create_app(
     in_flight: set[str] = set()  # best-effort guard against concurrent retries (single process)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:

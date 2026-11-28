@@ -2,6 +2,14 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+ActionTaken = Literal[
+    "dry_run",
+    "created",
+    "linked_duplicate",
+    "queued_for_approval",
+    "already_processed",
+]
+
 
 class IntakeRequest(BaseModel):
     source: str = Field(
@@ -57,13 +65,7 @@ class TriageDecision(BaseModel):
 
 
 class TriageResult(BaseModel):
-    action_taken: Literal[
-        "dry_run",
-        "created",
-        "linked_duplicate",
-        "queued_for_approval",
-        "already_processed",
-    ]
+    action_taken: ActionTaken
     work_item_id: int | None = None
     work_item_url: str | None = None
     decision: TriageDecision | None = None

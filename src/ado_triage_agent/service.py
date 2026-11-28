@@ -1,11 +1,16 @@
 """Intake orchestration: dedupe -> search -> triage -> write to Azure DevOps."""
 
-from typing import Any, Literal
+from typing import Any
 
 from ado_triage_agent.ado_client import AzureDevOpsClient
 from ado_triage_agent.config import Settings
-from ado_triage_agent.models import IntakeRequest, TriageDecision, TriageResult
-from ado_triage_agent.triage_engine import TriageEngine, extract_keywords
+from ado_triage_agent.models import (
+    ActionTaken,
+    IntakeRequest,
+    TriageDecision,
+    TriageResult,
+)
+from ado_triage_agent.triage_engine import TriageEvaluator, extract_keywords
 
 
 def _source_meta(payload: IntakeRequest) -> str:
@@ -15,13 +20,8 @@ def _source_meta(payload: IntakeRequest) -> str:
     )
 
 
-def _is_confident_duplicate(decision: TriageDecision) -> bool:
-    """Only a duplicate the model (and the guardrails) are sure about is auto-linked."""
-    return decision.duplicate_of_id is not None and not decision.requires_human_approval
-
-
 class IntakeService:
-    def __init__(self, settings: Settings, ado: AzureDevOpsClient, engine: TriageEngine) -> None:
+    def __init__(self, settings: Settings, ado: AzureDevOpsClient, engine: TriageEvaluator) -> None:
         self._settings = settings
         self._ado = ado
         self._engine = engine
@@ -41,11 +41,14 @@ class IntakeService:
         )
 
     async def _link_duplicate(
-        self, payload: IntakeRequest, decision: TriageDecision, source_meta: str
+        self,
+        target_id: int,
+        payload: IntakeRequest,
+        decision: TriageDecision,
+        source_meta: str,
     ) -> TriageResult:
-        assert decision.duplicate_of_id is not None
         updated = await self._ado.add_duplicate_comment(
-            target_id=decision.duplicate_of_id,
+            target_id=target_id,
             raw_text=payload.raw_text,
             rationale=decision.triage_rationale,
             source_meta=source_meta,
@@ -63,7 +66,7 @@ class IntakeService:
         created = await self._ado.create_work_item(
             decision, source_meta=source_meta, extra_tags=[ref_tag] if ref_tag else []
         )
-        action: Literal["queued_for_approval", "created"] = (
+        action: ActionTaken = (
             "queued_for_approval" if decision.requires_human_approval else "created"
         )
         return TriageResult(
@@ -84,8 +87,9 @@ class IntakeService:
             return TriageResult(action_taken="dry_run", decision=decision)
 
         source_meta = _source_meta(payload)
-        # An *uncertain* duplicate falls through to creating a new item flagged for approval,
-        # with a Related link to the candidate (see AzureDevOpsClient.create_work_item).
-        if _is_confident_duplicate(decision):
-            return await self._link_duplicate(payload, decision, source_meta)
+        # Only a *confident* duplicate is auto-linked. An uncertain one falls through to creating
+        # a new item flagged for approval, with a Related link to the candidate.
+        target_id = decision.duplicate_of_id
+        if target_id is not None and not decision.requires_human_approval:
+            return await self._link_duplicate(target_id, payload, decision, source_meta)
         return await self._create(decision, source_meta, ref_tag)
